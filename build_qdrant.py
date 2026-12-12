@@ -1,7 +1,8 @@
 from dotenv import load_dotenv
 from langchain_openai import AzureOpenAIEmbeddings
 from qdrant_client import QdrantClient
-from qdrant_client.models import PointStruct, VectorParams, Distance, PointIdsList
+from qdrant_client.models import (PointStruct, VectorParams, Distance, PointIdsList, PayloadSchemaType,
+                                  SetPayloadOperation, SetPayload, Filter, FieldCondition, MatchValue)
 from qdrant_client.http.exceptions import UnexpectedResponse
 from langchain_core.documents import Document
 from langchain.text_splitter import RecursiveCharacterTextSplitter
@@ -44,7 +45,8 @@ def update_qdrant():
     documents = [
         Document(
             page_content=f"{str(row['title']).strip()} {str(row['content']).strip()}",
-            metadata={"date": row["date"], "author": row["author"], "link": row["link"]}
+            metadata={"date": row["date"], "author": row["author"], "link": row["link"],
+                      "title": str(row["title"]).strip()}
         )
         for _, row in posts_df.iterrows()
     ]
@@ -153,6 +155,23 @@ def update_qdrant():
                     sleep_pbar.update(1)
 
     p_bar.close()
+
+    # ------------------- Sync article titles -------------------
+    # The chatbot shows each source's title. Chunks embedded before titles were stored (pre Dec 2026)
+    # are skipped above as already present, so set the title on every article's chunks each run.
+    # Payload-only: no re-embedding, idempotent, and it also picks up edited titles.
+    qdrant_client.create_payload_index(collection_name, field_name="link",
+                                       field_schema=PayloadSchemaType.KEYWORD)
+    title_ops = [
+        SetPayloadOperation(set_payload=SetPayload(
+            payload={"title": str(row["title"]).strip()},
+            filter=Filter(must=[FieldCondition(key="link", match=MatchValue(value=row["link"]))]),
+        ))
+        for _, row in posts_df.iterrows()
+    ]
+    for i in range(0, len(title_ops), 200):
+        qdrant_client.batch_update_points(collection_name=collection_name, update_operations=title_ops[i:i + 200])
+    print(f"Synced titles for {len(title_ops)} articles")
 
     # ------------------- Prune stale / duplicate points -------------------
     # Runs only after every current chunk is uploaded, so the collection is never left empty.
